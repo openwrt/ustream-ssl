@@ -431,22 +431,36 @@ __hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
 __hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len)
 {
 	void *ssl = us->ssl;
-	int ret;
+	int done = 0;
 
-	ERR_clear_error();
+	/* With SSL_MODE_ENABLE_PARTIAL_WRITE, SSL_write() returns after a
+	 * single record. Keep writing until all data is consumed or the
+	 * library would block, so a short count is only returned when no
+	 * further progress is possible right now.
+	 */
+	while (done < len) {
+		int ret, err;
 
-	ret = SSL_write(ssl, buf, len);
+		ERR_clear_error();
 
-	if (ret < 0) {
-		int err = SSL_get_error(ssl, ret);
+		ret = SSL_write(ssl, buf + done, len - done);
+		if (ret > 0) {
+			done += ret;
+			continue;
+		}
+
+		if (!ret)
+			break;
+
+		err = SSL_get_error(ssl, ret);
 		if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
-			return 0;
+			break;
 
 		ustream_ssl_error(us, err);
 		return -1;
 	}
 
-	return ret;
+	return done;
 }
 
 __hidden int __ustream_ssl_read(struct ustream_ssl *us, char *buf, int len)
