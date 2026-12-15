@@ -46,6 +46,7 @@ struct ustream_ssl_ctx {
 	ustream_ssl_debug_cb debug_cb;
 	void *debug_cb_priv;
 	bool server;
+	int authmode;
 	int *ciphersuites;
 
 	void *session_data;
