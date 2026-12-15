@@ -633,6 +633,9 @@ __hidden void *__ustream_ssl_session_new(struct ustream_ssl_ctx *ctx)
 	if (mbedtls_ssl_session_load(&sess, ctx->session_data, ctx->session_data_len) == 0)
 		mbedtls_ssl_set_session(ssl, &sess);
 
+	/* mbedtls_ssl_set_session() copies the session */
+	mbedtls_ssl_session_free(&sess);
+
 	return ssl;
 }
 
