@@ -79,6 +79,16 @@ static void ustream_ssl_check_conn(struct ustream_ssl *us)
 			return;
 	}
 
+	/* Applications also reject the peer from .notify_connected by setting
+	 * .eof, e.g. on a host name mismatch. Clear .connected again, so that
+	 * none of the paths which flush the write buffer sends the data queued
+	 * before the handshake to this peer.
+	 */
+	if (us->stream.eof) {
+		us->connected = false;
+		return;
+	}
+
 	ustream_write_pending(s);
 }
 
