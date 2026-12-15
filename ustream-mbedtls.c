@@ -56,6 +56,33 @@ static void ssl_conf_max_version_tls12(mbedtls_ssl_config *conf)
 
 #endif
 
+/* us->ssl points to this, so it can be passed as mbedtls_ssl_context */
+struct ustream_mbedtls_ssl {
+	mbedtls_ssl_context ssl;
+
+	/* peer name when the handshake started, i.e. in the ClientHello */
+	char *hello_host;
+	bool started;
+
+	/* a cached session was offered, with the verification state of the
+	 * connection that established it
+	 */
+	bool offered;
+	uint32_t offered_verify;
+	bool offered_have_cert;
+
+	/* verification state of this connection */
+	bool verified;
+	uint32_t verify;
+	bool have_cert;
+};
+
+static const char *ssl_peer_name(struct ustream_ssl *us)
+{
+	/* the name last passed to mbedtls_ssl_set_hostname() */
+	return us->peer_cn ? us->peer_cn : us->server_name;
+}
+
 static void ssl_conf_authmode(struct ustream_ssl_ctx *ctx, int authmode)
 {
 	ctx->authmode = authmode;
@@ -289,6 +316,15 @@ __ustream_ssl_context_new(bool server)
 	} else {
 		ssl_conf_authmode(ctx, MBEDTLS_SSL_VERIFY_OPTIONAL);
 		mbedtls_ssl_conf_ciphersuites(conf, default_ciphersuites_client);
+		/* Mbed TLS 3.6.1+ only reports new session tickets, which are
+		 * needed to save the session, when asked to. 4.x always does.
+		 */
+#if defined(MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED) && \
+    defined(MBEDTLS_SSL_PROTO_TLS1_3) && \
+    defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+		mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(conf,
+			MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
 	}
 
 #if defined(MBEDTLS_SSL_CACHE_C)
@@ -437,6 +473,7 @@ __hidden int __ustream_ssl_set_require_validation(struct ustream_ssl_ctx *ctx, b
 __hidden void __ustream_ssl_context_free(struct ustream_ssl_ctx *ctx)
 {
 	free(ctx->session_data);
+	free(ctx->session_host);
 #if defined(MBEDTLS_SSL_CACHE_C)
 	mbedtls_ssl_cache_free(&ctx->cache);
 #endif
@@ -459,25 +496,58 @@ static void
 __ustream_ssl_save_session(struct ustream_ssl *us)
 {
 	struct ustream_ssl_ctx *ctx = us->ctx;
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	const char *name = ssl_peer_name(us);
 	mbedtls_ssl_session sess;
+	unsigned char *data;
+	char *host;
+	size_t len;
 
 	if (ctx->server)
 		return;
 
 	free(ctx->session_data);
 	ctx->session_data = NULL;
+	ctx->session_data_len = 0;
+	free(ctx->session_host);
+	ctx->session_host = NULL;
+
+	/* The session is only resumed for the same peer name, and the result
+	 * of its verification is kept for the resumed connections, which do
+	 * not verify the peer again. Skip sessions without a name, or whose
+	 * name changed after the ClientHello.
+	 */
+	if (!s->verified || !s->hello_host || !name || strcmp(name, s->hello_host))
+		return;
+
+	host = strdup(s->hello_host);
+	if (!host)
+		return;
 
 	mbedtls_ssl_session_init(&sess);
 	if (mbedtls_ssl_get_session(us->ssl, &sess) != 0)
-		return;
+		goto out;
 
-	mbedtls_ssl_session_save(&sess, NULL, 0, &ctx->session_data_len);
-	ctx->session_data = malloc(ctx->session_data_len);
-	if (!ctx->session_data ||
-	    mbedtls_ssl_session_save(&sess, ctx->session_data, ctx->session_data_len,
-				     &ctx->session_data_len))
-		ctx->session_data_len = 0;
+	mbedtls_ssl_session_save(&sess, NULL, 0, &len);
+	data = malloc(len);
+	if (!data)
+		goto out;
+
+	if (mbedtls_ssl_session_save(&sess, data, len, &len)) {
+		free(data);
+		goto out;
+	}
+
+	ctx->session_data = data;
+	ctx->session_data_len = len;
+	ctx->session_host = host;
+	ctx->session_verify = s->verify;
+	ctx->session_have_cert = s->have_cert;
+	host = NULL;
+
+out:
 	mbedtls_ssl_session_free(&sess);
+	free(host);
 }
 #endif
 
@@ -505,22 +575,13 @@ static int ssl_check_return(struct ustream_ssl *us, int ret)
 	}
 }
 
-static void ustream_ssl_verify_cert(struct ustream_ssl *us)
+static void ustream_ssl_report_verify(struct ustream_ssl *us, uint32_t r,
+				     bool have_cert)
 {
-	void *ssl = us->ssl;
 	const char *msg = NULL;
 	bool cn_mismatch;
-	int r;
 
-	r = mbedtls_ssl_get_verify_result(ssl);
-
-	/* Verification was disabled (MBEDTLS_SSL_VERIFY_NONE), which is not an
-	 * error, but neither the certificate nor the name were checked. Mbed TLS
-	 * 4.x also reports it with this flag for clients, while older versions
-	 * return 0, so check the configured mode as well.
-	 */
-	if (us->ctx->authmode == MBEDTLS_SSL_VERIFY_NONE ||
-	    (r & MBEDTLS_X509_BADCERT_SKIP_VERIFY))
+	if (r & MBEDTLS_X509_BADCERT_SKIP_VERIFY)
 		return;
 
 	cn_mismatch = r & MBEDTLS_X509_BADCERT_CN_MISMATCH;
@@ -542,20 +603,98 @@ static void ustream_ssl_verify_cert(struct ustream_ssl *us)
 	}
 
 	/* mbedtls_ssl_get_verify_result() also returns 0 when no peer
-	 * certificate was presented or verification was skipped, so require a
-	 * peer certificate like the openssl backend does.
+	 * certificate was presented, so require a peer certificate like the
+	 * openssl backend does.
 	 */
-	if (mbedtls_ssl_get_peer_cert(ssl))
-		us->valid_cert = true;
+	us->valid_cert = have_cert;
+	us->valid_cn = !cn_mismatch;
+}
 
-	if (!cn_mismatch)
-		us->valid_cn = true;
+static void ustream_ssl_verify_cert(struct ustream_ssl *us)
+{
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	const char *name;
+	uint32_t r;
+	bool have_cert;
+
+	r = mbedtls_ssl_get_verify_result(&s->ssl);
+	have_cert = mbedtls_ssl_get_peer_cert(&s->ssl) != NULL;
+
+	/* A resumed TLS 1.3 session does not carry the peer certificate, and
+	 * the peer is not verified again: Mbed TLS 4.x reports the verification
+	 * as skipped, 3.6 a result that was not saved with the session. Use the
+	 * result of the connection that established the session instead, if
+	 * the peer name is still the one the session was offered for.
+	 */
+	if (s->offered && !have_cert) {
+		name = ssl_peer_name(us);
+		if (name && !strcmp(name, s->hello_host)) {
+			r = s->offered_verify;
+			have_cert = s->offered_have_cert;
+		} else {
+			r = MBEDTLS_X509_BADCERT_SKIP_VERIFY;
+		}
+	}
+
+	/* Verification was disabled (MBEDTLS_SSL_VERIFY_NONE), which is not an
+	 * error, but neither the certificate nor the name were checked. Mbed TLS
+	 * 4.x also reports it with the skip flag for clients, while older
+	 * versions return 0, so check the configured mode as well.
+	 */
+	if (us->ctx->authmode == MBEDTLS_SSL_VERIFY_NONE)
+		r = MBEDTLS_X509_BADCERT_SKIP_VERIFY;
+
+	s->verified = true;
+	s->verify = r;
+	s->have_cert = have_cert;
+
+	ustream_ssl_report_verify(us, r, have_cert);
+}
+
+/* Offer the cached session if it was established with the same peer name.
+ * Mbed TLS fails the handshake if the name of a TLS 1.3 ticket does not
+ * match, and the verification result kept with it only applies to that name.
+ */
+static void ustream_ssl_resume_session(struct ustream_ssl *us)
+{
+	struct ustream_ssl_ctx *ctx = us->ctx;
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	const char *name = ssl_peer_name(us);
+	mbedtls_ssl_session sess;
+
+	s->started = true;
+	if (ctx->server || !name)
+		return;
+
+	s->hello_host = strdup(name);
+	if (!s->hello_host)
+		return;
+
+	if (!ctx->session_data_len || !ctx->session_host ||
+	    strcmp(ctx->session_host, s->hello_host))
+		return;
+
+	mbedtls_ssl_session_init(&sess);
+	if (mbedtls_ssl_session_load(&sess, ctx->session_data, ctx->session_data_len) == 0 &&
+	    mbedtls_ssl_set_session(&s->ssl, &sess) == 0) {
+		s->offered = true;
+		s->offered_verify = ctx->session_verify;
+		s->offered_have_cert = ctx->session_have_cert;
+	}
+
+	/* mbedtls_ssl_set_session() copies the session */
+	mbedtls_ssl_session_free(&sess);
 }
 
 __hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
 {
+	struct ustream_mbedtls_ssl *s = us->ssl;
 	void *ssl = us->ssl;
 	int r;
+
+	/* the peer name is known now, unlike when the session was created */
+	if (!s->started)
+		ustream_ssl_resume_session(us);
 
 	do {
 		r = mbedtls_ssl_handshake(ssl);
@@ -622,36 +761,29 @@ __hidden void __ustream_ssl_set_debug(struct ustream_ssl_ctx *ctx, int level,
 
 __hidden void *__ustream_ssl_session_new(struct ustream_ssl_ctx *ctx)
 {
-	mbedtls_ssl_context *ssl;
-	mbedtls_ssl_session sess;
+	struct ustream_mbedtls_ssl *s;
 
-	ssl = calloc(1, sizeof(*ssl));
-	if (!ssl)
+	s = calloc(1, sizeof(*s));
+	if (!s)
 		return NULL;
 
-	mbedtls_ssl_init(ssl);
+	mbedtls_ssl_init(&s->ssl);
 
-	if (mbedtls_ssl_setup(ssl, &ctx->conf)) {
-		free(ssl);
+	if (mbedtls_ssl_setup(&s->ssl, &ctx->conf)) {
+		mbedtls_ssl_free(&s->ssl);
+		free(s);
 		return NULL;
 	}
 
-	if (!ctx->session_data_len)
-		return ssl;
-
-	mbedtls_ssl_session_init(&sess);
-	if (mbedtls_ssl_session_load(&sess, ctx->session_data, ctx->session_data_len) == 0)
-		mbedtls_ssl_set_session(ssl, &sess);
-
-	/* mbedtls_ssl_set_session() copies the session */
-	mbedtls_ssl_session_free(&sess);
-
-	return ssl;
+	return s;
 }
 
 __hidden void __ustream_ssl_session_free(struct ustream_ssl *us)
 {
-	mbedtls_ssl_close_notify(us->ssl);
-	mbedtls_ssl_free(us->ssl);
-	free(us->ssl);
+	struct ustream_mbedtls_ssl *s = us->ssl;
+
+	mbedtls_ssl_close_notify(&s->ssl);
+	mbedtls_ssl_free(&s->ssl);
+	free(s->hello_host);
+	free(s);
 }

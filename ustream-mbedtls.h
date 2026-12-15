@@ -49,8 +49,14 @@ struct ustream_ssl_ctx {
 	int authmode;
 	int *ciphersuites;
 
+	/* cached client session, with the peer name it was established for
+	 * and the result of that peer's verification
+	 */
 	void *session_data;
 	size_t session_data_len;
+	char *session_host;
+	uint32_t session_verify;
+	bool session_have_cert;
 };
 
 static inline char *__ustream_ssl_strerror(int error, char *buffer, int len)
