@@ -56,6 +56,12 @@ static void ssl_conf_max_version_tls12(mbedtls_ssl_config *conf)
 
 #endif
 
+static void ssl_conf_authmode(struct ustream_ssl_ctx *ctx, int authmode)
+{
+	ctx->authmode = authmode;
+	mbedtls_ssl_conf_authmode(&ctx->conf, authmode);
+}
+
 static void debug_cb(void *ctx_p, int level,
                      const char *file, int line,
                      const char *str)
@@ -277,11 +283,11 @@ __ustream_ssl_context_new(bool server)
 #endif
 
 	if (server) {
-		mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_NONE);
+		ssl_conf_authmode(ctx, MBEDTLS_SSL_VERIFY_NONE);
 		mbedtls_ssl_conf_ciphersuites(conf, default_ciphersuites_server);
 		ssl_conf_min_version_tls12(conf);
 	} else {
-		mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+		ssl_conf_authmode(ctx, MBEDTLS_SSL_VERIFY_OPTIONAL);
 		mbedtls_ssl_conf_ciphersuites(conf, default_ciphersuites_client);
 	}
 
@@ -314,7 +320,7 @@ __hidden int __ustream_ssl_add_ca_crt_file(struct ustream_ssl_ctx *ctx, const ch
 		return -1;
 
 	mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
-	mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+	ssl_conf_authmode(ctx, MBEDTLS_SSL_VERIFY_OPTIONAL);
 	return 0;
 }
 
@@ -423,7 +429,7 @@ __hidden int __ustream_ssl_set_require_validation(struct ustream_ssl_ctx *ctx, b
 	/* force TLS 1.2 when not requiring validation for now */
 	if (!require && !ctx->server)
 		ssl_conf_max_version_tls12(&ctx->conf);
-	mbedtls_ssl_conf_authmode(&ctx->conf, mode);
+	ssl_conf_authmode(ctx, mode);
 
 	return 0;
 }
@@ -507,14 +513,18 @@ static void ustream_ssl_verify_cert(struct ustream_ssl *us)
 	int r;
 
 	r = mbedtls_ssl_get_verify_result(ssl);
-	cn_mismatch = r & MBEDTLS_X509_BADCERT_CN_MISMATCH;
-	r &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
 
 	/* Verification was disabled (MBEDTLS_SSL_VERIFY_NONE), which is not an
-	 * error. Mbed TLS 4.x also reports it with this flag for clients, while
-	 * older versions return 0.
+	 * error, but neither the certificate nor the name were checked. Mbed TLS
+	 * 4.x also reports it with this flag for clients, while older versions
+	 * return 0, so check the configured mode as well.
 	 */
-	r &= ~MBEDTLS_X509_BADCERT_SKIP_VERIFY;
+	if (us->ctx->authmode == MBEDTLS_SSL_VERIFY_NONE ||
+	    (r & MBEDTLS_X509_BADCERT_SKIP_VERIFY))
+		return;
+
+	cn_mismatch = r & MBEDTLS_X509_BADCERT_CN_MISMATCH;
+	r &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
 
 	if (r & MBEDTLS_X509_BADCERT_EXPIRED)
 		msg = "certificate has expired";
