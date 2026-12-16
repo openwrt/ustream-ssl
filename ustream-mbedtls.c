@@ -610,7 +610,13 @@ static void ustream_ssl_report_verify(struct ustream_ssl *us, uint32_t r,
 	 * openssl backend does.
 	 */
 	us->valid_cert = have_cert;
-	us->valid_cn = !cn_mismatch;
+
+	/* Mbed TLS only checks the name if a hostname was set, and then
+	 * against server_name when no peer_cn was given. valid_cn reports a
+	 * match with peer_cn, so like the openssl backend, it is false
+	 * without one.
+	 */
+	us->valid_cn = us->peer_cn && have_cert && !cn_mismatch;
 }
 
 static void ustream_ssl_verify_cert(struct ustream_ssl *us)
