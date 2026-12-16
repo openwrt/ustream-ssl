@@ -306,10 +306,18 @@ static bool ustream_ssl_verify_cn(struct ustream_ssl *us, X509 *cert)
 		return false;
 
 # ifndef WOLFSSL_OPENSSL_H_
+	/*
+	 * Deprecated since OpenSSL 4.1 in favour of checking the name as
+	 * part of the chain verification, which would report a name
+	 * mismatch as a certificate error instead of via valid_cn.
+	 */
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 	if (peer_cn_is_ip_addr(us->peer_cn))
 		ret = X509_check_ip_asc(cert, us->peer_cn, 0);
 	else
 		ret = X509_check_host(cert, us->peer_cn, 0, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL);
+#  pragma GCC diagnostic pop
 # else
 	ret = wolfSSL_X509_check_host(cert, us->peer_cn, 0, 0, NULL);
 # endif
