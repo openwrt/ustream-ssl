@@ -81,6 +81,13 @@ struct ustream_mbedtls_ssl {
 
 	/* the peer passed the verification, not counting the name check */
 	bool verified;
+
+	/* Mbed TLS has output that it could not send yet, see
+	 * ssl_track_send(), and a write call returned
+	 * MBEDTLS_ERR_SSL_WANT_WRITE with its data in that output
+	 */
+	bool out_pending;
+	bool write_blocked;
 };
 
 static bool ssl_name_eq(const char *a, const char *b)
@@ -149,9 +156,22 @@ static void debug_cb(void *ctx_p, int level,
 	ctx->debug_cb(ctx->debug_cb_priv, level, buf);
 }
 
+/* Mbed TLS always passes the output that it has not sent yet to the send
+ * callback, so it is pending as long as a call did not send all of it.
+ */
+static int ssl_track_send(struct ustream_ssl *us, size_t len, int ret)
+{
+	struct ustream_mbedtls_ssl *s = us->ssl;
+
+	s->out_pending = ret < 0 || (size_t) ret < len;
+
+	return ret;
+}
+
 static int s_ustream_read(void *ctx, unsigned char *buf, size_t len)
 {
-	struct ustream *s = ctx;
+	struct ustream_ssl *us = ctx;
+	struct ustream *s = us->conn;
 	char *sbuf;
 	int slen;
 
@@ -169,23 +189,40 @@ static int s_ustream_read(void *ctx, unsigned char *buf, size_t len)
 	return slen;
 }
 
-static int s_ustream_write(void *ctx, const unsigned char *buf, size_t len)
+static int __s_ustream_write(struct ustream *s, const unsigned char *buf, size_t len)
 {
-	struct ustream *s = ctx;
 	int ret;
 
 	ret = ustream_write(s, (const char *) buf, len, false);
 	if (ret < 0 || s->write_error)
 		return MBEDTLS_ERR_NET_SEND_FAILED;
 
+	/* Nothing was accepted: the write buffer of the stream is full
+	 * (w.max_buffers), or a buffer could not be allocated. Mbed TLS takes
+	 * 0 as success and drops the rest of the record. If data is pending,
+	 * the write is retried from notify_write once it drains, so report it
+	 * as would block. Otherwise no retry would happen.
+	 */
+	if (!ret && s->w.data_bytes)
+		return MBEDTLS_ERR_SSL_WANT_WRITE;
+	if (!ret)
+		return MBEDTLS_ERR_NET_SEND_FAILED;
+
 	return ret;
+}
+
+static int s_ustream_write(void *ctx, const unsigned char *buf, size_t len)
+{
+	struct ustream_ssl *us = ctx;
+
+	return ssl_track_send(us, len, __s_ustream_write(us->conn, buf, len));
 }
 
 static int s_fd_read(void *ctx, unsigned char *buf, size_t len)
 {
-	struct uloop_fd *ufd = ctx;
+	struct ustream_ssl *us = ctx;
 	mbedtls_net_context net = {
-		.fd = ufd->fd
+		.fd = us->fd.fd
 	};
 
 	return mbedtls_net_recv(&net, buf, len);
@@ -193,20 +230,20 @@ static int s_fd_read(void *ctx, unsigned char *buf, size_t len)
 
 static int s_fd_write(void *ctx, const unsigned char *buf, size_t len)
 {
-	struct uloop_fd *ufd = ctx;
+	struct ustream_ssl *us = ctx;
 	mbedtls_net_context net = {
-		.fd = ufd->fd
+		.fd = us->fd.fd
 	};
 
-	return mbedtls_net_send(&net, buf, len);
+	return ssl_track_send(us, len, mbedtls_net_send(&net, buf, len));
 }
 
 __hidden void ustream_set_io(struct ustream_ssl *us)
 {
 	if (us->conn)
-		mbedtls_ssl_set_bio(us->ssl, us->conn, s_ustream_write, s_ustream_read, NULL);
+		mbedtls_ssl_set_bio(us->ssl, us, s_ustream_write, s_ustream_read, NULL);
 	else
-		mbedtls_ssl_set_bio(us->ssl, &us->fd, s_fd_write, s_fd_read, NULL);
+		mbedtls_ssl_set_bio(us->ssl, us, s_fd_write, s_fd_read, NULL);
 }
 
 /* Mbed TLS 4.x uses the PSA random generator internally */
@@ -824,25 +861,64 @@ __hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
 
 __hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len)
 {
-	void *ssl = us->ssl;
-	int ret;
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	int ret, max;
 
-	do {
-		ret = mbedtls_ssl_write(ssl, (const unsigned char *) buf, len);
-		if (ret > 0)
-			return ret;
+	/* After MBEDTLS_ERR_SSL_WANT_WRITE, the data of the call is in a record
+	 * that was not sent completely, and the next call with the same data
+	 * only sends the rest. Other calls send the rest as well: e.g.
+	 * mbedtls_ssl_read() and mbedtls_ssl_write() continue the processing of
+	 * a TLS 1.3 session ticket, which flushes the output first, and the
+	 * latter then returns MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET. The
+	 * next call would take the data for a new record and send it twice, so
+	 * report it as written then, as Mbed TLS would have.
+	 */
+	for (;;) {
+		if (s->write_blocked && !s->out_pending) {
+			s->write_blocked = false;
+			max = mbedtls_ssl_get_max_out_record_payload(&s->ssl);
+			if (max > 0 && len > max)
+				return max;
 
-		/* mbedtls_ssl_write() only returns 0 for no data */
-		if (!ret)
-			return -1;
+			return len;
+		}
+
+		/* While a session ticket is processed, mbedtls_ssl_write()
+		 * continues the handshake first, then takes the data for a new
+		 * record, even if the handshake sent the record of the blocked
+		 * call. Do that step here to notice it. This does nothing if
+		 * the handshake is over. mbedtls_ssl_is_handshake_over() does
+		 * not help, it also returns true while a ticket is processed.
+		 */
+		ret = mbedtls_ssl_handshake(&s->ssl);
+		if (!ret) {
+			if (s->write_blocked && !s->out_pending)
+				continue;
+
+			ret = mbedtls_ssl_write(&s->ssl, (const unsigned char *) buf, len);
+			if (ret > 0) {
+				s->write_blocked = false;
+				return ret;
+			}
+
+			/* mbedtls_ssl_write() only returns 0 for no data */
+			if (!ret)
+				return -1;
+
+			/* the handshake is over, so the data was taken */
+			if (ret == MBEDTLS_ERR_SSL_WANT_WRITE)
+				s->write_blocked = true;
+		}
 
 		ret = ssl_check_return(us, ret);
-	} while (ret == U_SSL_RETRY);
+		if (ret == U_SSL_RETRY)
+			continue;
 
-	if (ret == U_SSL_PENDING)
-		return 0;
+		if (ret == U_SSL_PENDING)
+			return 0;
 
-	return -1;
+		return -1;
+	}
 }
 
 __hidden int __ustream_ssl_read(struct ustream_ssl *us, char *buf, int len)
