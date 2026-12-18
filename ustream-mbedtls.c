@@ -826,25 +826,24 @@ __hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
 __hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len)
 {
 	void *ssl = us->ssl;
-	int done = 0, ret = 0;
+	int ret;
 
-	while (done != len) {
-		ret = mbedtls_ssl_write(ssl, (const unsigned char *) buf + done, len - done);
-		if (ret < 0) {
-			ret = ssl_check_return(us, ret);
-			if (ret == U_SSL_RETRY)
-				continue;
+	do {
+		ret = mbedtls_ssl_write(ssl, (const unsigned char *) buf, len);
+		if (ret > 0)
+			return ret;
 
-			if (ret == U_SSL_PENDING)
-				return done;
-
+		/* mbedtls_ssl_write() only returns 0 for no data */
+		if (!ret)
 			return -1;
-		}
 
-		done += ret;
-	}
+		ret = ssl_check_return(us, ret);
+	} while (ret == U_SSL_RETRY);
 
-	return done;
+	if (ret == U_SSL_PENDING)
+		return 0;
+
+	return -1;
 }
 
 __hidden int __ustream_ssl_read(struct ustream_ssl *us, char *buf, int len)

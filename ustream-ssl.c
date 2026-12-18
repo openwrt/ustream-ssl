@@ -163,38 +163,150 @@ static void ustream_ssl_notify_state(struct ustream *s)
 	ustream_state_change(s->next);
 }
 
+/* At most one TLS record per call into the SSL library, which bounds the data
+ * of a blocked call that has to be passed again on the retry
+ */
+#define USTREAM_SSL_MAX_WRITE	16384
+
+/* Copy the first size bytes of the write buffers, for a retry that has to
+ * cover more data than the first buffer holds. buf and len must be the data
+ * of the first buffer, as passed by ustream_write_pending().
+ */
+static char *ustream_ssl_gather(struct ustream *s, const char *buf, int len,
+				int size)
+{
+	struct ustream_buf *b = s->w.head;
+	int copied = 0;
+	char *data;
+
+	if (!b || buf != b->data || len != b->tail - b->data)
+		return NULL;
+
+	data = malloc(size);
+	if (!data)
+		return NULL;
+
+	for (; b && copied < size; b = b->next) {
+		int n = b->tail - b->data;
+
+		if (n > size - copied)
+			n = size - copied;
+
+		memcpy(data + copied, b->data, n);
+		copied += n;
+	}
+
+	if (copied < size) {
+		free(data);
+		return NULL;
+	}
+
+	return data;
+}
+
+/* Retry the blocked call with exactly its data, us->pending_write bytes.
+ * Data that the ustream core did not buffer, e.g. after a failed allocation,
+ * cannot be retried, so fail the write then.
+ */
+static int ustream_ssl_write_retry(struct ustream_ssl *us, const char *buf, int len)
+{
+	struct ustream *s = &us->stream;
+	int pending = us->pending_write;
+	char *data = NULL;
+	int ret;
+
+	if (!s->w.head || buf != s->w.head->data) {
+		us->pending_write = 0;
+		return -1;
+	}
+
+	if (len < pending) {
+		data = ustream_ssl_gather(s, buf, len, pending);
+		if (!data) {
+			us->pending_write = 0;
+			return -1;
+		}
+	}
+
+	ret = __ustream_ssl_write(us, data ? data : buf, pending);
+	free(data);
+
+	if (ret <= 0) {
+		if (ret < 0)
+			us->pending_write = 0;
+		return ret;
+	}
+
+	/* the SSL library accepted data beyond the first buffer: report the
+	 * first buffer as written, and the rest as the next buffers come in
+	 */
+	us->pending_write = 0;
+	if (ret > len) {
+		us->pending_write = -(ret - len);
+		return len;
+	}
+
+	return ret;
+}
+
 static int ustream_ssl_write(struct ustream *s, const char *buf, int len, bool more)
 {
 	struct ustream_ssl *us = container_of(s, struct ustream_ssl, stream);
-	int ret;
+	int done = 0, ret;
 
 	if (!us->connected || us->error)
 		return 0;
 
-	if (us->conn && us->conn->w.data_bytes)
-		return 0;
-
-	/* Data that the SSL library did not accept is buffered by the ustream
-	 * core and retried from the buffers, i.e. with a different address and
-	 * typically a different length. SSL write retry semantics require the
-	 * retry to cover exactly the data of the failed call: with a shorter
-	 * retry OpenSSL fails ("bad write retry"), while mbedTLS reports the
-	 * retried length as written even though only the previously packaged
-	 * record is sent, corrupting the stream. Cap the retry length to the
-	 * length of the failed call to keep both libraries consistent.
+	/* Data already accepted by a retry, see ustream_ssl_write_retry().
+	 * Write the rest of the buffer right away: ustream_write_pending()
+	 * stops at a short count and waits for the next notification.
 	 */
-	if (us->pending_write > 0 && len > us->pending_write)
-		len = us->pending_write;
-
-	ret = __ustream_ssl_write(us, buf, len);
-	if (ret < 0) {
-		us->pending_write = 0;
-		return ret;
+	if (us->pending_write < 0) {
+		done = len < -us->pending_write ? len : -us->pending_write;
+		us->pending_write += done;
+		if (done == len)
+			return done;
 	}
 
-	us->pending_write = len - ret;
+	if (us->conn && us->conn->w.data_bytes)
+		return done;
 
-	return ret;
+	/* When the SSL library would block, it may have taken the data of the
+	 * call into a record already, and the next call has to pass the same
+	 * data again: a shorter call fails with openssl ("bad length"), and
+	 * mbedTLS reports it as written while it sends the whole record, so
+	 * the rest is sent twice. The ustream core buffers the data and
+	 * retries it one buffer at a time, so the retry may have to be
+	 * gathered from several buffers.
+	 */
+	if (us->pending_write > 0) {
+		ret = ustream_ssl_write_retry(us, buf, len);
+		if (ret <= 0 || us->pending_write < 0)
+			return ret;
+
+		done = ret;
+	}
+
+	/* write until all data is consumed or the SSL library would block */
+	while (done < len) {
+		int n = len - done;
+
+		if (n > USTREAM_SSL_MAX_WRITE)
+			n = USTREAM_SSL_MAX_WRITE;
+
+		ret = __ustream_ssl_write(us, buf + done, n);
+		if (ret < 0)
+			return ret;
+
+		if (!ret) {
+			us->pending_write = n;
+			break;
+		}
+
+		done += ret;
+	}
+
+	return done;
 }
 
 static void ustream_ssl_set_read_blocked(struct ustream *s)
