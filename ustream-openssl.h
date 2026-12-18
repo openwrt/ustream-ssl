@@ -29,6 +29,13 @@
 
 #include <stdbool.h>
 
+/* out of memory, as an error code for __ustream_ssl_strerror() */
+#ifdef WOLFSSL_SSL_H
+#define U_SSL_ERR_NOMEM	MEMORY_E
+#else
+#define U_SSL_ERR_NOMEM	((int) ERR_PACK(ERR_LIB_SSL, 0, ERR_R_MALLOC_FAILURE))
+#endif
+
 struct ustream_ssl_ctx {
 	SSL_CTX *ssl;
 	BIO *debug_bio;

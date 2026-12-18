@@ -35,6 +35,9 @@
 #include <mbedtls/ssl_cache.h>
 #endif
 
+/* out of memory, as an error code for __ustream_ssl_strerror() */
+#define U_SSL_ERR_NOMEM	MBEDTLS_ERR_SSL_ALLOC_FAILED
+
 struct ustream_ssl_ctx {
 	mbedtls_ssl_config conf;
 	mbedtls_pk_context key;
