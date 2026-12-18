@@ -86,6 +86,9 @@ static int
 s_ustream_write(BIO *b, const char *buf, int len)
 {
 	struct bio_ctx *ctx;
+	int ret;
+
+	BIO_clear_retry_flags(b);
 
 	if (!buf || len <= 0)
 		return 0;
@@ -97,7 +100,18 @@ s_ustream_write(BIO *b, const char *buf, int len)
 	if (ctx->stream->write_error)
 		return len;
 
-	return ustream_write(ctx->stream, buf, len, false);
+	/* Nothing was accepted: the write buffer of the stream is full
+	 * (w.max_buffers), or a buffer could not be allocated. If data is
+	 * pending, the write is retried from notify_write once it drains,
+	 * so report it as would block. Otherwise no retry would happen.
+	 */
+	ret = ustream_write(ctx->stream, buf, len, false);
+	if (!ret && ctx->stream->w.data_bytes)
+		BIO_set_retry_write(b);
+	if (!ret)
+		return -1;
+
+	return ret;
 }
 
 static int
