@@ -456,9 +456,7 @@ __hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int le
 	if (ret > 0)
 		return ret;
 
-	if (!ret)
-		return 0;
-
+	/* 0 is a failure as well, e.g. on a closed connection */
 	err = SSL_get_error(ssl, ret);
 	if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
 		return 0;
