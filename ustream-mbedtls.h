@@ -49,14 +49,16 @@ struct ustream_ssl_ctx {
 	int authmode;
 	int *ciphersuites;
 
-	/* cached client session, with the peer name it was established for
-	 * and the result of that peer's verification
+	/* cached client session, with the peer name it was established for,
+	 * whether that was sent as SNI, and the certificate (DER) of the peer
+	 * to check the name. Only sessions of verified peers are kept.
 	 */
 	void *session_data;
 	size_t session_data_len;
-	char *session_host;
-	uint32_t session_verify;
-	bool session_have_cert;
+	char *session_name;
+	bool session_sni;
+	unsigned char *session_cert;
+	size_t session_cert_len;
 };
 
 static inline char *__ustream_ssl_strerror(int error, char *buffer, int len)
@@ -65,16 +67,11 @@ static inline char *__ustream_ssl_strerror(int error, char *buffer, int len)
 	return buffer;
 }
 
-static inline void __ustream_ssl_set_server_name(struct ustream_ssl *us)
-{
-	mbedtls_ssl_set_hostname(us->ssl, us->server_name);
-}
+void __ustream_ssl_set_server_name(struct ustream_ssl *us);
 
 static inline int __ustream_ssl_update_peer_cn(struct ustream_ssl *us)
 {
-	if (mbedtls_ssl_set_hostname(us->ssl, us->peer_cn))
-		return -ENOMEM;
-
+	/* peer_cn is checked after the handshake, see ustream-mbedtls.c */
 	return 0;
 }
 
