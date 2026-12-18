@@ -60,27 +60,66 @@ static void ssl_conf_max_version_tls12(mbedtls_ssl_config *conf)
 struct ustream_mbedtls_ssl {
 	mbedtls_ssl_context ssl;
 
-	/* peer name when the handshake started, i.e. in the ClientHello */
-	char *hello_host;
+	/* server_name as passed to mbedtls_ssl_set_hostname(): Mbed TLS sends
+	 * it as SNI, binds TLS 1.3 tickets to it and checks the peer
+	 * certificate against it
+	 */
+	char *hostname;
+
+	/* name of the peer when the handshake started: the hostname, or
+	 * peer_cn without one. Sessions are only resumed for the same name.
+	 */
+	char *hello_name;
 	bool started;
 
-	/* a cached session was offered, with the verification state of the
-	 * connection that established it
+	/* a cached session was offered, with the verification result and
+	 * the certificate (DER) of the peer that established it
 	 */
 	bool offered;
 	uint32_t offered_verify;
-	bool offered_have_cert;
+	unsigned char *offered_cert;
+	size_t offered_cert_len;
 
-	/* verification state of this connection */
+	/* verification result of this connection, without the name check */
 	bool verified;
 	uint32_t verify;
-	bool have_cert;
 };
 
-static const char *ssl_peer_name(struct ustream_ssl *us)
+static bool ssl_name_eq(const char *a, const char *b)
 {
-	/* the name last passed to mbedtls_ssl_set_hostname() */
-	return us->peer_cn ? us->peer_cn : us->server_name;
+	if (!a || !b)
+		return a == b;
+
+	return !strcmp(a, b);
+}
+
+static int ssl_strdup(char **dest, const char *src)
+{
+	*dest = NULL;
+	if (!src)
+		return 0;
+
+	*dest = strdup(src);
+
+	return *dest ? 0 : -1;
+}
+
+static int ssl_memdup(unsigned char **dest, size_t *dest_len,
+		      const unsigned char *src, size_t len)
+{
+	*dest = NULL;
+	*dest_len = 0;
+	if (!src)
+		return 0;
+
+	*dest = malloc(len);
+	if (!*dest)
+		return -1;
+
+	memcpy(*dest, src, len);
+	*dest_len = len;
+
+	return 0;
 }
 
 static void ssl_conf_authmode(struct ustream_ssl_ctx *ctx, int authmode)
@@ -473,7 +512,8 @@ __hidden int __ustream_ssl_set_require_validation(struct ustream_ssl_ctx *ctx, b
 __hidden void __ustream_ssl_context_free(struct ustream_ssl_ctx *ctx)
 {
 	free(ctx->session_data);
-	free(ctx->session_host);
+	free(ctx->session_name);
+	free(ctx->session_cert);
 #if defined(MBEDTLS_SSL_CACHE_C)
 	mbedtls_ssl_cache_free(&ctx->cache);
 #endif
@@ -497,11 +537,11 @@ __ustream_ssl_save_session(struct ustream_ssl *us)
 {
 	struct ustream_ssl_ctx *ctx = us->ctx;
 	struct ustream_mbedtls_ssl *s = us->ssl;
-	const char *name = ssl_peer_name(us);
+	const mbedtls_x509_crt *crt;
 	mbedtls_ssl_session sess;
-	unsigned char *data;
-	char *host;
-	size_t len;
+	unsigned char *data, *cert = NULL;
+	size_t len, cert_len;
+	char *name;
 
 	if (ctx->server)
 		return;
@@ -509,22 +549,34 @@ __ustream_ssl_save_session(struct ustream_ssl *us)
 	free(ctx->session_data);
 	ctx->session_data = NULL;
 	ctx->session_data_len = 0;
-	free(ctx->session_host);
-	ctx->session_host = NULL;
+	free(ctx->session_name);
+	ctx->session_name = NULL;
+	free(ctx->session_cert);
+	ctx->session_cert = NULL;
+	ctx->session_cert_len = 0;
 
 	/* The session is only resumed for the same peer name, and the result
 	 * of its verification is kept for the resumed connections, which do
-	 * not verify the peer again. Skip sessions without a name, or whose
-	 * name changed after the ClientHello.
+	 * not verify the peer again. Skip sessions without a name.
 	 */
-	if (!s->verified || !s->hello_host || !name || strcmp(name, s->hello_host))
+	if (!s->verified || !s->hello_name)
 		return;
 
-	host = strdup(s->hello_host);
-	if (!host)
+	if (ssl_strdup(&name, s->hello_name))
 		return;
 
 	mbedtls_ssl_session_init(&sess);
+
+	/* keep the peer certificate to check the name of resumed connections */
+	crt = mbedtls_ssl_get_peer_cert(&s->ssl);
+	if (crt) {
+		if (ssl_memdup(&cert, &cert_len, crt->raw.p, crt->raw.len))
+			goto out;
+	} else if (ssl_memdup(&cert, &cert_len, s->offered_cert,
+			      s->offered_cert_len)) {
+		goto out;
+	}
+
 	if (mbedtls_ssl_get_session(us->ssl, &sess) != 0)
 		goto out;
 
@@ -540,14 +592,18 @@ __ustream_ssl_save_session(struct ustream_ssl *us)
 
 	ctx->session_data = data;
 	ctx->session_data_len = len;
-	ctx->session_host = host;
+	ctx->session_name = name;
+	ctx->session_sni = !!s->hostname;
 	ctx->session_verify = s->verify;
-	ctx->session_have_cert = s->have_cert;
-	host = NULL;
+	ctx->session_cert = cert;
+	ctx->session_cert_len = cert_len;
+	name = NULL;
+	cert = NULL;
 
 out:
 	mbedtls_ssl_session_free(&sess);
-	free(host);
+	free(name);
+	free(cert);
 }
 #endif
 
@@ -608,38 +664,83 @@ static void ustream_ssl_report_verify(struct ustream_ssl *us, uint32_t r,
 	 */
 	us->valid_cert = have_cert;
 
-	/* Mbed TLS only checks the name if a hostname was set, and then
-	 * against server_name when no peer_cn was given. valid_cn reports a
-	 * match with peer_cn, so like the openssl backend, it is false
-	 * without one.
+	/* valid_cn reports a match with peer_cn, so like the openssl
+	 * backend, it is false without one.
 	 */
 	us->valid_cn = us->peer_cn && have_cert && !cn_mismatch;
+}
+
+/* Check the name of the peer certificate against peer_cn, and return
+ * MBEDTLS_X509_BADCERT_CN_MISMATCH if it does not match.
+ */
+static uint32_t ustream_ssl_check_peer_cn(struct ustream_ssl *us,
+					  const mbedtls_x509_crt *crt)
+{
+	uint32_t flags = 0;
+
+	/* valid_cn is false without peer_cn anyway */
+	if (!us->peer_cn)
+		return 0;
+
+	/* Mbed TLS has no public function to check only the name. Only use
+	 * the name flag: without trusted CAs, nothing else is verified, and
+	 * the chain was verified during the handshake.
+	 */
+	mbedtls_x509_crt_verify((mbedtls_x509_crt *) crt, NULL, NULL,
+				us->peer_cn, &flags, NULL, NULL);
+
+	return flags & MBEDTLS_X509_BADCERT_CN_MISMATCH;
+}
+
+/* Name check of a resumed connection, against the certificate of the
+ * connection that established the session
+ */
+static uint32_t ustream_ssl_check_offered_peer_cn(struct ustream_ssl *us)
+{
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	mbedtls_x509_crt crt;
+	uint32_t r = MBEDTLS_X509_BADCERT_CN_MISMATCH;
+
+	mbedtls_x509_crt_init(&crt);
+	if (!mbedtls_x509_crt_parse_der(&crt, s->offered_cert, s->offered_cert_len))
+		r = ustream_ssl_check_peer_cn(us, &crt);
+	mbedtls_x509_crt_free(&crt);
+
+	return r;
 }
 
 static void ustream_ssl_verify_cert(struct ustream_ssl *us)
 {
 	struct ustream_mbedtls_ssl *s = us->ssl;
-	const char *name;
+	const mbedtls_x509_crt *crt;
 	uint32_t r;
 	bool have_cert;
 
 	r = mbedtls_ssl_get_verify_result(&s->ssl);
-	have_cert = mbedtls_ssl_get_peer_cert(&s->ssl) != NULL;
+	crt = mbedtls_ssl_get_peer_cert(&s->ssl);
+	have_cert = crt != NULL;
 
-	/* A resumed TLS 1.3 session does not carry the peer certificate, and
-	 * the peer is not verified again: Mbed TLS 4.x reports the verification
-	 * as skipped, 3.6 a result that was not saved with the session. Use the
-	 * result of the connection that established the session instead, if
-	 * the peer name is still the one the session was offered for.
-	 */
-	if (s->offered && !have_cert) {
-		name = ssl_peer_name(us);
-		if (name && !strcmp(name, s->hello_host)) {
-			r = s->offered_verify;
-			have_cert = s->offered_have_cert;
-		} else {
-			r = MBEDTLS_X509_BADCERT_SKIP_VERIFY;
+	if (crt) {
+		/* Mbed TLS checks the name against the hostname, which is
+		 * server_name. Check it against peer_cn instead, like the
+		 * openssl backend, unless both are the same.
+		 */
+		if (!us->peer_cn || !ssl_name_eq(us->peer_cn, s->hostname)) {
+			r &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
+			r |= ustream_ssl_check_peer_cn(us, crt);
 		}
+	} else if (s->offered) {
+		/* A resumed TLS 1.3 session does not carry the peer
+		 * certificate, and the peer is not verified again: Mbed TLS
+		 * 4.x reports the verification as skipped, 3.6 a result that
+		 * was not saved with the session. Use the result and the
+		 * certificate of the connection that established the session
+		 * instead.
+		 */
+		r = s->offered_verify;
+		have_cert = s->offered_cert != NULL;
+		if (have_cert)
+			r |= ustream_ssl_check_offered_peer_cn(us);
 	}
 
 	/* Verification was disabled (MBEDTLS_SSL_VERIFY_NONE), which is not an
@@ -650,34 +751,38 @@ static void ustream_ssl_verify_cert(struct ustream_ssl *us)
 	if (us->ctx->authmode == MBEDTLS_SSL_VERIFY_NONE)
 		r = MBEDTLS_X509_BADCERT_SKIP_VERIFY;
 
+	/* the name is checked again for resumed connections */
 	s->verified = true;
-	s->verify = r;
-	s->have_cert = have_cert;
+	s->verify = r & ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
 
 	ustream_ssl_report_verify(us, r, have_cert);
 }
 
 /* Offer the cached session if it was established with the same peer name.
- * Mbed TLS fails the handshake if the name of a TLS 1.3 ticket does not
- * match, and the verification result kept with it only applies to that name.
+ * Mbed TLS fails the handshake if the hostname of a TLS 1.3 ticket does not
+ * match, and the verification result kept with it only applies to that peer.
  */
 static void ustream_ssl_resume_session(struct ustream_ssl *us)
 {
 	struct ustream_ssl_ctx *ctx = us->ctx;
 	struct ustream_mbedtls_ssl *s = us->ssl;
-	const char *name = ssl_peer_name(us);
+	const char *name = s->hostname ? s->hostname : us->peer_cn;
 	mbedtls_ssl_session sess;
 
 	s->started = true;
 	if (ctx->server || !name)
 		return;
 
-	s->hello_host = strdup(name);
-	if (!s->hello_host)
+	if (ssl_strdup(&s->hello_name, name))
 		return;
 
-	if (!ctx->session_data_len || !ctx->session_host ||
-	    strcmp(ctx->session_host, s->hello_host))
+	if (!ctx->session_data_len || !ctx->session_name ||
+	    strcmp(ctx->session_name, s->hello_name) ||
+	    ctx->session_sni != !!s->hostname)
+		return;
+
+	if (ssl_memdup(&s->offered_cert, &s->offered_cert_len,
+		       ctx->session_cert, ctx->session_cert_len))
 		return;
 
 	mbedtls_ssl_session_init(&sess);
@@ -685,7 +790,10 @@ static void ustream_ssl_resume_session(struct ustream_ssl *us)
 	    mbedtls_ssl_set_session(&s->ssl, &sess) == 0) {
 		s->offered = true;
 		s->offered_verify = ctx->session_verify;
-		s->offered_have_cert = ctx->session_have_cert;
+	} else {
+		free(s->offered_cert);
+		s->offered_cert = NULL;
+		s->offered_cert_len = 0;
 	}
 
 	/* mbedtls_ssl_set_session() copies the session */
@@ -790,6 +898,29 @@ __hidden void __ustream_ssl_session_free(struct ustream_ssl *us)
 
 	mbedtls_ssl_close_notify(&s->ssl);
 	mbedtls_ssl_free(&s->ssl);
-	free(s->hello_host);
+	free(s->hostname);
+	free(s->hello_name);
+	free(s->offered_cert);
 	free(s);
+}
+
+/* Only server_name is passed to Mbed TLS as hostname, so that it is the
+ * SNI, as with the openssl backend. peer_cn is checked separately, see
+ * ustream_ssl_check_peer_cn().
+ */
+__hidden void __ustream_ssl_set_server_name(struct ustream_ssl *us)
+{
+	struct ustream_mbedtls_ssl *s = us->ssl;
+	char *name;
+
+	if (ssl_strdup(&name, us->server_name))
+		return;
+
+	if (mbedtls_ssl_set_hostname(&s->ssl, name)) {
+		free(name);
+		return;
+	}
+
+	free(s->hostname);
+	s->hostname = name;
 }
