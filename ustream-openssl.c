@@ -112,7 +112,11 @@ __ustream_ssl_context_new(bool server)
 	const void *m;
 	SSL_CTX *c;
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	/* OpenSSL 3.0 or newer is required, see SSL_get1_peer_certificate().
+	 * wolfSSL reports the OpenSSL version that its configuration is
+	 * compatible with, which can be older than 1.1.0.
+	 */
+#if defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER < 0x10100000L
 	static bool _init = false;
 
 	if (!_init) {
@@ -169,17 +173,19 @@ __ustream_ssl_context_new(bool server)
 	SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE);
 # endif
 #endif
-#if defined(SSL_CTX_set_ecdh_auto) && OPENSSL_VERSION_NUMBER < 0x10100000L
+#if defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER < 0x10100000L
+# ifdef SSL_CTX_set_ecdh_auto
 	SSL_CTX_set_ecdh_auto(c, 1);
-#elif OPENSSL_VERSION_NUMBER >= 0x10101000L
+# endif
+#elif !defined(HAVE_WOLFSSL) || OPENSSL_VERSION_NUMBER >= 0x10101000L
 	SSL_CTX_set_ciphersuites(c, tls13_ciphersuites);
 #endif
 	if (server) {
-#if OPENSSL_VERSION_NUMBER >= 0x10100000L
-		SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
-#else
+#if defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER < 0x10100000L
 		SSL_CTX_set_options(c, SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 |
 				       SSL_OP_NO_TLSv1_1);
+#else
+		SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
 #endif
 #if defined(HAVE_WOLFSSL)
 		SSL_CTX_set_options(c, SSL_AD_NO_RENEGOTIATION);

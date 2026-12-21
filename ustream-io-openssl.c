@@ -21,7 +21,6 @@
 #include <libubox/ustream.h>
 
 #include "ustream-ssl.h"
-#include "openssl_bio_compat.h"
 #include "ustream-internal.h"
 
 static int
