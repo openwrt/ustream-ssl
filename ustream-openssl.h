@@ -22,6 +22,9 @@
 #if defined(HAVE_WOLFSSL)
 #include <wolfssl/options.h>
 #include <wolfssl/openssl/ssl.h>
+#if LIBWOLFSSL_VERSION_HEX < 0x05000000
+#error "wolfSSL 5.0 or newer is required"
+#endif
 #else
 #include <openssl/ssl.h>
 #include <openssl/err.h>
