@@ -181,9 +181,8 @@ __ustream_ssl_context_new(bool server)
 		SSL_CTX_set_options(c, SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 |
 				       SSL_OP_NO_TLSv1_1);
 #endif
-#if defined(HAVE_WOLFSSL)
-		SSL_CTX_set_options(c, SSL_AD_NO_RENEGOTIATION);
-#else
+		/* wolfSSL defines SSL_OP_NO_RENEGOTIATION since 5.6.6 */
+#ifdef SSL_OP_NO_RENEGOTIATION
 		SSL_CTX_set_options(c, SSL_OP_NO_RENEGOTIATION);
 #endif
 
