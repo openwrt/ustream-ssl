@@ -356,7 +356,7 @@ static void ustream_ssl_verify_cert(struct ustream_ssl *us)
 }
 
 #ifdef WOLFSSL_SSL_H
-static bool handle_wolfssl_asn_error(struct ustream_ssl *us, int r)
+static bool wolfssl_is_asn_error(int r)
 {
 	switch (r) {
 	case ASN_PARSE_E:
@@ -397,8 +397,6 @@ static bool handle_wolfssl_asn_error(struct ustream_ssl *us, int r)
 	case ASN_PATHLEN_SIZE_E:
 	case ASN_PATHLEN_INV_E:
 	case ASN_SELF_SIGNED_E:
-		if (us->notify_verify_error)
-			us->notify_verify_error(us, r, wc_GetErrorString(r));
 		return true;
 	}
 
@@ -428,8 +426,23 @@ __hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
 		return U_SSL_PENDING;
 
 #ifdef WOLFSSL_SSL_H
-	if (handle_wolfssl_asn_error(us, r))
-		return U_SSL_OK;
+	/* With SSL_VERIFY_PEER, wolfSSL aborts the handshake when the peer
+	 * certificate cannot be verified. Report the certificate error through
+	 * notify_verify_error, then fail the connection: the handshake did not
+	 * complete. If the application already rejected the peer by setting
+	 * .eof, do not report the failure a second time.
+	 */
+	if (wolfssl_is_asn_error(r) && us->notify_verify_error) {
+		struct ustream_free_guard guard;
+
+		ustream_free_guard_set(&us->stream, &guard);
+		us->notify_verify_error(us, r, wc_GetErrorString(r));
+		if (ustream_free_guard_check(&us->stream, &guard))
+			return U_SSL_ERROR;
+
+		if (us->stream.eof)
+			return U_SSL_ERROR;
+	}
 #endif
 
 	ustream_ssl_error(us, r);
