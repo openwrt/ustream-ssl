@@ -270,8 +270,12 @@ static bool ustream_ssl_poll(struct ustream *s)
 static void ustream_ssl_fd_cb(struct uloop_fd *fd, unsigned int events)
 {
 	struct ustream_ssl *us = container_of(fd, struct ustream_ssl, fd);
+	struct ustream_free_guard guard;
 
+	ustream_free_guard_set(&us->stream, &guard);
 	__ustream_ssl_poll(us);
+	if (ustream_free_guard_check(&us->stream, &guard))
+		return;
 
 	if (!(events & ULOOP_WRITE))
 		return;
