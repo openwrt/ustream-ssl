@@ -29,15 +29,13 @@ static int s_ustream_read(char *buf, int len, void *ctx)
 	char *sbuf;
 	int slen;
 
-	if (s->eof)
-		return -3;
-
 	sbuf = ustream_get_read_buf(s, &slen);
 	if (slen > len)
 		slen = len;
 
+	/* Report the end of the stream only after the buffered data */
 	if (!slen)
-		return -2;
+		return s->eof ? -3 : -2;
 
 	memcpy(buf, sbuf, slen);
 	ustream_consume(s, slen);

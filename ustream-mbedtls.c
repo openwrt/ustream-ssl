@@ -85,15 +85,13 @@ static int s_ustream_read(void *ctx, unsigned char *buf, size_t len)
 	char *sbuf;
 	int slen;
 
-	if (s->eof)
-		return 0;
-
 	sbuf = ustream_get_read_buf(s, &slen);
 	if ((size_t) slen > len)
 		slen = len;
 
+	/* Report the end of the stream only after the buffered data */
 	if (!slen)
-		return MBEDTLS_ERR_SSL_WANT_READ;
+		return s->eof ? 0 : MBEDTLS_ERR_SSL_WANT_READ;
 
 	memcpy(buf, sbuf, slen);
 	ustream_consume(s, slen);
