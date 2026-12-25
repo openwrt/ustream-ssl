@@ -121,6 +121,14 @@ static bool __ustream_ssl_poll(struct ustream_ssl *us)
 				if (ustream_free_guard_check(s, &guard))
 					return more;
 			}
+
+			/* ustream_poll() can get back here through notify_read
+			 * and fill the read buffer, so buf is outdated
+			 */
+			buf = ustream_reserve(s, 1, &len);
+			if (!len)
+				break;
+
 			ret = __ustream_ssl_read(us, buf, len);
 		}
 
