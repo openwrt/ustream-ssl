@@ -187,9 +187,8 @@ __ustream_ssl_context_new(bool server)
 #else
 		SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
 #endif
-#if defined(HAVE_WOLFSSL)
-		SSL_CTX_set_options(c, SSL_AD_NO_RENEGOTIATION);
-#else
+		/* wolfSSL defines SSL_OP_NO_RENEGOTIATION since 5.6.6 */
+#ifdef SSL_OP_NO_RENEGOTIATION
 		SSL_CTX_set_options(c, SSL_OP_NO_RENEGOTIATION);
 #endif
 
