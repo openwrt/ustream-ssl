@@ -24,11 +24,20 @@
 #include "ustream-ssl.h"
 #include "ustream-internal.h"
 
+static bool __ustream_ssl_poll(struct ustream_ssl *us);
+
 static void ustream_ssl_error_cb(struct uloop_timeout *t)
 {
 	struct ustream_ssl *us = container_of(t, struct ustream_ssl, error_timer);
 	static char buffer[128];
 	int error = us->error;
+
+	/* without an error, reading has been unblocked */
+	if (!error) {
+		if (!us->stream.read_blocked && !us->stream.eof)
+			__ustream_ssl_poll(us);
+		return;
+	}
 
 	if (us->notify_error)
 		us->notify_error(us, error, __ustream_ssl_strerror(us->error, buffer, sizeof(buffer)));
@@ -222,6 +231,16 @@ static void ustream_ssl_set_read_blocked(struct ustream *s)
 
 	if (us->conn) {
 		ustream_set_read_blocked(us->conn, !!s->read_blocked);
+
+		/* Data that is already buffered in the SSL library or in the
+		 * underlying stream does not trigger another read event. Read
+		 * it from the main loop, since the application may still be
+		 * consuming data here. The error timer is free for this as
+		 * long as there is no error.
+		 */
+		if (!s->read_blocked && !s->eof && !us->error)
+			uloop_timeout_set(&us->error_timer, 0);
+
 		return;
 	}
 
