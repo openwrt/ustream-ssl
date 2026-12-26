@@ -45,6 +45,10 @@ void __ustream_ssl_set_debug(struct ustream_ssl_ctx *ctx, int level, ustream_ssl
 void __ustream_ssl_context_free(struct ustream_ssl_ctx *ctx);
 enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us);
 int __ustream_ssl_read(struct ustream_ssl *us, char *buf, int len);
+/* One write call into the SSL library: returns the number of bytes accepted,
+ * 0 if it would block, in which case the next call has to pass the same data
+ * again, or -1 on error.
+ */
 int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len);
 void __ustream_ssl_session_free(struct ustream_ssl *us);
 
