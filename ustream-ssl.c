@@ -240,18 +240,16 @@ static void ustream_ssl_set_read_blocked(struct ustream *s)
 	struct ustream_ssl *us = container_of(s, struct ustream_ssl, stream);
 	unsigned int ev = ULOOP_WRITE | ULOOP_EDGE_TRIGGER;
 
+	/* Data that is already buffered in the SSL library or in the underlying
+	 * stream does not trigger another read event. Read it from the main
+	 * loop, since the application may still be consuming data here. The
+	 * error timer is free for this as long as there is no error.
+	 */
+	if (!s->read_blocked && !s->eof && !us->error)
+		uloop_timeout_set(&us->error_timer, 0);
+
 	if (us->conn) {
 		ustream_set_read_blocked(us->conn, !!s->read_blocked);
-
-		/* Data that is already buffered in the SSL library or in the
-		 * underlying stream does not trigger another read event. Read
-		 * it from the main loop, since the application may still be
-		 * consuming data here. The error timer is free for this as
-		 * long as there is no error.
-		 */
-		if (!s->read_blocked && !s->eof && !us->error)
-			uloop_timeout_set(&us->error_timer, 0);
-
 		return;
 	}
 
